@@ -34,7 +34,7 @@ WORKSPACE = HERE.parents[2]
 # ready at ~14 s instead of ~98 s (work/bridge-v2/build_ifs_prio.py).
 DEFAULT_IFS = WORKSPACE / "work/bridge-v2/ifs/walthread_keyboard_dma_v2_prio.ifs"
 NATIVE_IFS = WORKSPACE / "work/bridge-v2/ifs/walthread_keyboard_dma_v2_native.ifs"
-DEFAULT_RENDERER = WORKSPACE / "work/bridge-v2/host/nbt-glhost-v2.exe"
+DEFAULT_RENDERER = (WORKSPACE / "work/bridge-v2/host-macos/nbt-glhost-v2") if sys.platform != "win32" else (WORKSPACE / "work/bridge-v2/host/nbt-glhost-v2.exe")
 # --legacy / --fast: the previous default DMA image (qemu-mhi2-derived bridge).
 LEGACY_IFS = WORKSPACE / "work/graphics-port/guest/walthread_keyboard_dma_navigation_hmi_probe_app12_trace_quiet.ifs"
 PREVIOUS_IFS = WORKSPACE / "work/graphics-port/guest/walthread_keyboard_batched_spin_navigation_hmi_probe_app12_trace_quiet.ifs"
@@ -50,8 +50,8 @@ DEFAULT_PROFILE_FILES = (
     WORKSPACE / "outputs/NBT_emulation_research/btld_00001275/Intel/fs/sda2/appimage.ifs",  # firmware
     WORKSPACE / "work/graphics-port/host/shader-cache",                     # firmware-derived shaders
     DEFAULT_RENDERER,
-    WORKSPACE / "work/graphics-port/host/angle/angle-x64/bin/libGLESv2.dll",
-    WORKSPACE / "work/emulation-tools/qemu-portable/qemu-system-x86_64.exe",
+    (WORKSPACE / "work/bridge-v2/host-macos/libGLESv2.dylib") if sys.platform != "win32" else (WORKSPACE / "work/graphics-port/host/angle/angle-x64/bin/libGLESv2.dll"),
+    Path(__import__("shutil").which("qemu-system-x86_64") or "/opt/homebrew/bin/qemu-system-x86_64") if sys.platform != "win32" else (WORKSPACE / "work/emulation-tools/qemu-portable/qemu-system-x86_64.exe"),
 )
 STARTUP_SCREEN = WORKSPACE / "work/startup-analysis"
 # tools/apply_coding.py: delivers the user's CAFD (coding/*.ncd) to the firmware.
@@ -79,7 +79,7 @@ class LiveViewer:
         self.extension_last_poll = 0
         import run_hmi
         self.accelerator = 'tcg' if software or not run_hmi.hypervisor_available() else 'whpx'
-        self.dma_transport = not software and not previous
+        self.dma_transport = (not software) and (not previous)
         self.poll_ms = 16 if self.dma_transport else 33
         if native:
             self.source_ifs, self.renderer_path = NATIVE_IFS, DEFAULT_RENDERER
@@ -858,12 +858,12 @@ def main():
     if sum(map(bool, (args.original,args.software, args.previous, args.fast, args.legacy, args.native))) > 1:
         parser.error("choose at most one of --software, --previous, --fast, --legacy")
     if not any((args.software, args.previous, args.fast, args.legacy)):
-        missing = [p for p in DEFAULT_PROFILE_FILES if not (p.is_dir() and any(p.iterdir()) if p.suffix == ""
+        missing = [p for p in DEFAULT_PROFILE_FILES if not ((p.is_dir() and any(p.iterdir())) if p.name == "shader-cache"
                                                              else p.is_file())]
         if missing:
             # RUN_NBT.cmd starts the viewer without a console: report in a window too.
             text = ("Required default profile files are missing (firmware or tools):\n\n" +
-                    "\n".join(str(p.relative_to(WORKSPACE)) for p in missing) +
+                    "\n".join(str(p.relative_to(WORKSPACE)) if p.is_relative_to(WORKSPACE) else str(p) for p in missing) +
                     "\n\nSee the Firmware section in README.md.")
             print(text, file=sys.stderr)
             try:

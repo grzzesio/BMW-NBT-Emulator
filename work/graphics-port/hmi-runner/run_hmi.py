@@ -9,6 +9,7 @@ import ctypes
 import hashlib
 import json
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -31,6 +32,8 @@ from native_socket_bridge import NativeSocketRendererBridge
 
 def hypervisor_available():
     """Check the active Windows hypervisor, including from WOW64 Python."""
+    if sys.platform != "win32":
+        return False
     import os
     system = "Sysnative" if struct.calcsize("P") == 4 else "System32"
     powershell = (Path(os.environ["SystemRoot"]) / system /
@@ -40,7 +43,7 @@ def hypervisor_available():
          "$ErrorActionPreference='Stop'; "
          "(Get-CimInstance Win32_ComputerSystem).HypervisorPresent"],
         capture_output=True, text=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW)
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
         raise RuntimeError("Cannot check Windows hypervisor: " + result.stderr.strip())
     return result.stdout.strip().lower() == "true"
@@ -143,11 +146,18 @@ def read_text(path):
     return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
 
 
+def _sha256_stream(stream):
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        h.update(chunk)
+    return h.hexdigest()
+
+
 def fingerprint(path):
     if not path.is_file():
         return {"path": str(path), "exists": False, "bytes": 0}
     with path.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        digest = _sha256_stream(source)
     return {"path": str(path), "exists": True, "bytes": path.stat().st_size,
             "sha256": digest}
 
@@ -232,7 +242,7 @@ def prepare_boot_image(boot, source, output, apic_hz):
     reference = boot.ROOT / 'btld_00001275/Intel/fs/sda2/appimage.ifs'
     def digest(path):
         with path.open('rb') as stream:
-            return hashlib.file_digest(stream, 'sha256').hexdigest()
+            return _sha256_stream(stream)
     # Include original firmware, loader implementation, reference and all options.
     identity = {'source': digest(source), 'loader': digest(Path(boot.__file__)),
                 'reference': digest(reference), 'apic_hz': apic_hz,
@@ -294,19 +304,26 @@ def run(source, seconds=30, transport="virtio", input_port=None, synchronize_clo
     if dma_transport and (not direct_renderer or not block_publication):
         raise ValueError('DMA transport requires the native renderer and block publication')
     source = Path(source).resolve()
-    qemu_program = QEMU.with_name('qemu-system-x86_64.exe') if accelerator == 'whpx' or dma_transport else QEMU
-    renderer = GRAPHICS / ('host/nbt-glhost-socket.exe' if direct_renderer else 'host/nbt-glhost.exe')
-    if block_publication:
-        renderer = GRAPHICS / 'host/nbt-glhost-publish.exe'
-    if dma_transport:
-        renderer = GRAPHICS / 'host/nbt-glhost-dma.exe'
+    if sys.platform != 'win32':
+        qemu_program = Path(shutil.which('qemu-system-x86_64') or '/opt/homebrew/bin/qemu-system-x86_64')
+        renderer = WORKSPACE / 'work/bridge-v2/host-macos/nbt-glhost-v2'
+    else:
+        qemu_program = QEMU.with_name('qemu-system-x86_64.exe') if accelerator == 'whpx' or dma_transport else QEMU
+        renderer = GRAPHICS / ('host/nbt-glhost-socket.exe' if direct_renderer else 'host/nbt-glhost.exe')
+        if block_publication:
+            renderer = GRAPHICS / 'host/nbt-glhost-publish.exe'
+        if dma_transport:
+            renderer = GRAPHICS / 'host/nbt-glhost-dma.exe'
     if renderer_path is not None:
         renderer = Path(renderer_path).resolve()
-    dll_dir = GRAPHICS / "host/angle/angle-x64/bin"
-    for dependency in (source, qemu_program, renderer, dll_dir / "libEGL.dll", dll_dir / "libGLESv2.dll"):
+    dll_dir = (WORKSPACE / 'work/bridge-v2/host-macos') if sys.platform != 'win32' else (GRAPHICS / "host/angle/angle-x64/bin")
+    egl_name = "libEGL.dylib" if sys.platform != 'win32' else "libEGL.dll"
+    gles_name = "libGLESv2.dylib" if sys.platform != 'win32' else "libGLESv2.dll"
+    for dependency in (source, qemu_program, renderer, dll_dir / egl_name, dll_dir / gles_name):
         if not dependency.is_file():
             raise FileNotFoundError(dependency)
-    ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
+    if sys.platform == 'win32':
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
     folder = HERE / "runs" / f"run-{time.time_ns()}"
     folder.mkdir(parents=True)
     envelope = folder / "original_qnx_hmi.elf"
@@ -323,7 +340,8 @@ def run(source, seconds=30, transport="virtio", input_port=None, synchronize_clo
         reserve.bind(("127.0.0.1", 0))
         monitor_port = reserve.getsockname()[1]
     accel_options = 'whpx,kernel-irqchip=on' if accelerator == 'whpx' else 'tcg,thread=single'
-    command = [str(qemu_program), "-machine", "pc", "-accel", accel_options, "-cpu", "qemu32",
+    machine_arg = "pc,memory-backend=pc.ram" if (sys.platform != 'win32' and dma_transport) else "pc"
+    command = [str(qemu_program), "-machine", machine_arg, "-accel", accel_options, "-cpu", "qemu32",
                "-m", "512M", "-smp", "1", "-icount",
                (f"shift={icount_shift},align=on,sleep=on" if synchronize_clock else
                 f"shift={icount_shift},sleep=on" if idle_sleep else f"shift={icount_shift},sleep=off"),
@@ -331,6 +349,9 @@ def run(source, seconds=30, transport="virtio", input_port=None, synchronize_clo
                "-serial", "file:" + str(serial_path), "-monitor", "none",
                "-qmp", f"tcp:127.0.0.1:{monitor_port},server=on,wait=off", "-nic", "none",
                "-no-reboot", "-no-shutdown"]
+    if sys.platform != 'win32' and dma_transport:
+        ram_file = folder / "pc.ram"
+        command.extend(["-object", f"memory-backend-file,id=pc.ram,size=512M,mem-path={ram_file},share=on"])
     if not instruction_counting:
         at = command.index('-icount')
         del command[at:at+2]
@@ -388,31 +409,39 @@ def run(source, seconds=30, transport="virtio", input_port=None, synchronize_clo
     crash_seen_at = None
     with monitor_path.open("wb") as monitor, stderr_path.open("wb") as stderr:
         try:
-            process = subprocess.Popen(command, cwd=QEMU.parent, stdin=subprocess.PIPE,
+            process = subprocess.Popen(command, cwd=qemu_program.parent, stdin=subprocess.PIPE,
                                        stdout=monitor, stderr=stderr,
-                                       creationflags=subprocess.CREATE_NO_WINDOW)
+                                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             bridge.start(connect_timeout=min(10, seconds))
             qmp = QmpMonitor(monitor_port, folder / "monitor-qmp.jsonl")
             result['qemu_pid'] = process.pid
             if dma_transport:
-                layout = qmp.command('human-monitor-command', {'command-line':'info ramblock'})
-                (folder/'ramblock.txt').write_text(layout)
-                match = re.search(r'^\s*pc\.ram\s+\d+\s+KiB\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+rw', layout, re.M|re.I)
-                if not match or int(match[1],16) or int(match[2],16)!=0x20000000:
-                    raise RuntimeError('DMA requires the explicit512MiB pc.ram mapping')
-                created, ended, kernel_time, user_time = [ctypes.c_uint64() for _ in range(4)]
-                get_times=ctypes.windll.kernel32.GetProcessTimes
-                get_times.argtypes=[ctypes.c_void_p]*5
-                get_times.restype=ctypes.c_int
-                if not get_times(ctypes.c_void_p(int(process._handle)),ctypes.byref(created),
-                                 ctypes.byref(ended),ctypes.byref(kernel_time),ctypes.byref(user_time)):
-                    raise RuntimeError('Cannot identify owned QEMU process lifetime')
-                config=folder/'dma-config.txt'
-                temporary=config.with_suffix('.tmp')
-                temporary.write_text(f'{process.pid} {int(match[4],16):x} {int(match[2],16):x} {created.value:x}\n')
-                temporary.replace(config)
-                result['dma_transport']={'ram_map_from_qmp':True,'qemu_pid':process.pid,
-                    'guarded_adapter_allocation_only':True,'config':str(config)}
+                if sys.platform != 'win32':
+                    config = folder / 'dma-config.txt'
+                    temporary = config.with_suffix('.tmp')
+                    temporary.write_text(f'{folder / "pc.ram"} 20000000\n')
+                    temporary.replace(config)
+                    result['dma_transport'] = {'shm_file': str(folder / 'pc.ram'), 'qemu_pid': process.pid,
+                        'config': str(config)}
+                else:
+                    layout = qmp.command('human-monitor-command', {'command-line':'info ramblock'})
+                    (folder/'ramblock.txt').write_text(layout)
+                    match = re.search(r'^\s*pc\.ram\s+\d+\s+KiB\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+rw', layout, re.M|re.I)
+                    if not match or int(match[1],16) or int(match[2],16)!=0x20000000:
+                        raise RuntimeError('DMA requires the explicit512MiB pc.ram mapping')
+                    created, ended, kernel_time, user_time = [ctypes.c_uint64() for _ in range(4)]
+                    get_times=ctypes.windll.kernel32.GetProcessTimes
+                    get_times.argtypes=[ctypes.c_void_p]*5
+                    get_times.restype=ctypes.c_int
+                    if not get_times(ctypes.c_void_p(int(process._handle)),ctypes.byref(created),
+                                     ctypes.byref(ended),ctypes.byref(kernel_time),ctypes.byref(user_time)):
+                        raise RuntimeError('Cannot identify owned QEMU process lifetime')
+                    config=folder/'dma-config.txt'
+                    temporary=config.with_suffix('.tmp')
+                    temporary.write_text(f'{process.pid} {int(match[4],16):x} {int(match[2],16):x} {created.value:x}\n')
+                    temporary.replace(config)
+                    result['dma_transport']={'ram_map_from_qmp':True,'qemu_pid':process.pid,
+                        'guarded_adapter_allocation_only':True,'config':str(config)}
             (folder/'run-info.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
             deadline = started + seconds
             while True:

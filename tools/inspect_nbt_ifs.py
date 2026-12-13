@@ -18,8 +18,11 @@ DEFAULT_PATTERNS = r'sport|torque|power|vehicle|engine|speed|rpm|bluetooth|exter
 
 
 def sha256_file(path):
+    h = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def bounded(data, offset, size, limit=None):

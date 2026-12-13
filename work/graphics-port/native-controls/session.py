@@ -1,11 +1,13 @@
 # © 2026 davisod & JEtsKi
 """Host controller session: original MTP packets over VM COM2, no HMI patches."""
+from __future__ import annotations
 import json
 import queue
 import re
 import select
 import socket
 import struct
+import sys
 import threading
 import time
 from pathlib import Path
@@ -61,7 +63,7 @@ class NativeInputSession:
         log_path = self.folder / 'controller-events.jsonl'
         log = log_path.open('w', encoding='utf-8')
         mailbox = None
-        if self.native_extension:
+        if self.native_extension and sys.platform == 'win32':
             from native_mailbox import NativeMailbox
             mailbox = NativeMailbox(self.folder)
         def event(kind, **fields):
@@ -227,15 +229,16 @@ class NativeInputSession:
                     except (OSError, ValueError, TypeError):
                         power = torque = 0
                     sports_sequence = (sports_sequence + 1) & 0xffff
-                    try:
-                        selected,applied=mailbox.exchange(power,torque)
-                        if selected in (4,12,13,14):
-                            event('native_device_selected', item_id=selected,
-                                  source={4:'bluetooth',12:'android_auto',13:'carplay',14:'navigation'}[selected])
-                        if applied is not None:
-                            event('native_sports_ack',power_percent=power,torque_percent=torque,sequence=applied,transport='owned_guest_mailbox')
-                    except OSError as error:
-                        event('native_mailbox_error',error=str(error))
+                    if mailbox is not None:
+                        try:
+                            selected,applied=mailbox.exchange(power,torque)
+                            if selected in (4,12,13,14):
+                                event('native_device_selected', item_id=selected,
+                                      source={4:'bluetooth',12:'android_auto',13:'carplay',14:'navigation'}[selected])
+                            if applied is not None:
+                                event('native_sports_ack',power_percent=power,torque_percent=torque,sequence=applied,transport='owned_guest_mailbox')
+                        except OSError as error:
+                            event('native_mailbox_error',error=str(error))
                         mailbox.close()
                     last_sports_send = now
 

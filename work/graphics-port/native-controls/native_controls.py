@@ -4,6 +4,7 @@
 All returned bytes go through the original mtp2most/MOST path. No menu state is
 invented. The caller owns socket I/O, scheduling and any button-pair delay.
 """
+from __future__ import annotations
 from dataclasses import dataclass
 import struct
 import threading
